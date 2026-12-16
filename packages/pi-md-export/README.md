@@ -1,3 +1,10 @@
+> ### Fork changes (`eeriemyxi-contributions/dot314`)
+>
+> Fork of [`w-winter/dot314`](https://github.com/w-winter/dot314) with the following changes to `pi-md-export`:
+>
+> - **Linux clipboard fix**: copying now uses `wl-copy` on Wayland and `xclip`/`xsel` on X11 instead of the native `@mariozechner/clipboard` module. That native module only writes to the X11 clipboard (missing the Wayland clipboard) and its X11 thread printed `Somebody else owns the clipboard now` straight to stdout, corrupting the Pi TUI. The native module is kept as a fallback on non-Linux.
+> - **Save & open in editor**: new third `/md` menu option that writes a temporary Markdown export to `/tmp/pi-md-export/` and opens it in an editor. Editor resolution: `$VISUAL`/`$EDITOR` → GUI editors (`code -r`, `cursor -r`, `zed`/`zeditor`, `subl`) → terminal editors (`nvim`, `vim`, `nano`, `hx`/`helix`) launched in a new terminal window (`$TERMINAL`, Ghostty, kitty, Alacritty, foot, WezTerm, GNOME Terminal, Konsole, Xfce Terminal) or a new tmux window when inside tmux. Temp exports older than 24h are cleaned up on the next open; if no editor is found, the saved path is reported.
+
 # Pi Markdown Export (`pi-md-export`)
 
 Export your current Pi session to a readable Markdown transcript. The command can export either the current `/tree` branch or the full session file, and it can limit the output to the last N turns.

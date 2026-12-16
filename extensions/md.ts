@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
 import * as Clipboard from "@mariozechner/clipboard";
 import * as fs from "fs";
 import * as os from "os";
@@ -484,10 +485,291 @@ async function generateMarkdownFromSession(
 }
 
 /**
- * Copy text to clipboard
+ * Run a clipboard writer command (e.g. wl-copy, xclip, xsel).
+ * Writers may daemonize to keep serving the selection, so detach them and do not
+ * capture their output.
+ */
+function runClipboardWriter(
+  command: string,
+  args: string[],
+  input: string,
+  timeoutMs = 5000
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const child = spawn(command, args, {
+      stdio: ["pipe", "ignore", "ignore"],
+      cwd: "/",
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(false);
+    }, timeoutMs);
+    child.on("error", () => finish(false));
+    child.on("close", (code) => finish(code === 0));
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+}
+
+/**
+ * Copy text to clipboard.
+ *
+ * On Linux, prefer the native desktop tools (wl-copy on Wayland, xclip/xsel on X11).
+ * The bundled @mariozechner/clipboard native module only talks to the X11 clipboard
+ * (so it misses the Wayland clipboard) and its X11 server thread prints noisy
+ * messages such as "Somebody else owns the clipboard now" straight to stdout, which
+ * corrupts the Pi TUI.
  */
 async function copyToClipboard(text: string): Promise<void> {
+  if (process.platform === "linux") {
+    const env = process.env;
+    const candidates: Array<[string, string[]]> = [];
+    if (env.WAYLAND_DISPLAY) {
+      candidates.push(["wl-copy", ["-t", "text/plain;charset=utf-8"]]);
+    }
+    if (env.DISPLAY) {
+      candidates.push(
+        ["xclip", ["-selection", "clipboard"]],
+        ["xsel", ["--clipboard", "--input"]]
+      );
+    }
+    for (const [command, args] of candidates) {
+      if (await runClipboardWriter(command, args, text)) {
+        return;
+      }
+    }
+  }
   await Clipboard.setText(text);
+}
+
+interface LaunchSpec {
+  command: string;
+  args: string[];
+  label: string;
+}
+
+const TERMINAL_EDITOR_NAMES = new Set([
+  "nvim",
+  "neovim",
+  "vim",
+  "vi",
+  "nano",
+  "pico",
+  "micro",
+  "hx",
+  "helix",
+  "joe",
+  "ne",
+  "emacs-nox",
+]);
+
+const GUI_EDITOR_CANDIDATES: Array<[string, string[]]> = [
+  ["code", ["-r"]],
+  ["cursor", ["-r"]],
+  ["zed", []],
+  ["zeditor", []],
+  ["subl", []],
+];
+
+const TERMINAL_EDITOR_CANDIDATES = ["nvim", "vim", "nano", "hx", "helix"];
+
+const TEMP_EXPORT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function parseCommandString(raw: string): string[] {
+  const parts: string[] = [];
+  const re = /"[^"]*"|'[^']*'|\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    parts.push(match[0].replace(/^["']|["']$/g, ""));
+  }
+  return parts;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function commandExists(command: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!command) {
+    return false;
+  }
+  if (command.includes("/") || command.includes("\\")) {
+    try {
+      fs.accessSync(command, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const pathVar = env.PATH || "";
+  for (const dir of pathVar.split(path.delimiter)) {
+    if (!dir) {
+      continue;
+    }
+    try {
+      fs.accessSync(path.join(dir, command), fs.constants.X_OK);
+      return true;
+    } catch {
+      // Keep searching.
+    }
+  }
+  return false;
+}
+
+/**
+ * Wrap a terminal editor (nvim, vim, ...) so it runs in a new terminal window
+ * (or a new tmux window when inside tmux), since extensions cannot suspend the TUI.
+ */
+function terminalEditorLauncher(
+  env: NodeJS.ProcessEnv,
+  editor: string[],
+  filePath: string
+): LaunchSpec | null {
+  const editorArgs = [...editor, filePath];
+  const label = path.basename(editor[0]);
+
+  if (env.TMUX && commandExists("tmux", env)) {
+    const commandString = editorArgs.map(shellQuote).join(" ");
+    return { command: "tmux", args: ["new-window", commandString], label };
+  }
+
+  const emulators: Array<{ names: string[]; buildArgs: (cmd: string[]) => string[] }> = [];
+  const envTerminal = (env.TERMINAL || "").trim();
+  if (envTerminal && !envTerminal.includes(" ")) {
+    emulators.push({ names: [envTerminal], buildArgs: (cmd) => ["-e", ...cmd] });
+  }
+  emulators.push(
+    { names: ["ghostty"], buildArgs: (cmd) => ["-e", ...cmd] },
+    { names: ["kitty"], buildArgs: (cmd) => ["-e", ...cmd] },
+    { names: ["alacritty"], buildArgs: (cmd) => ["-e", ...cmd] },
+    { names: ["foot"], buildArgs: (cmd) => ["-e", ...cmd] },
+    { names: ["wezterm"], buildArgs: (cmd) => ["start", "--", ...cmd] },
+    { names: ["gnome-terminal"], buildArgs: (cmd) => ["--", ...cmd] },
+    { names: ["konsole"], buildArgs: (cmd) => ["-e", ...cmd] },
+    { names: ["xfce4-terminal"], buildArgs: (cmd) => ["-x", ...cmd] },
+    { names: ["x-terminal-emulator"], buildArgs: (cmd) => ["-e", ...cmd] }
+  );
+
+  for (const emulator of emulators) {
+    for (const name of emulator.names) {
+      if (commandExists(name, env)) {
+        return { command: name, args: emulator.buildArgs(editorArgs), label };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the editor to open an export with.
+ *
+ * Order: $VISUAL/$EDITOR -> GUI editors (code -r, cursor, zed, ...) -> terminal
+ * editors launched in a new terminal window.
+ */
+function resolveEditorLaunch(
+  filePath: string,
+  env: NodeJS.ProcessEnv = process.env
+): LaunchSpec | null {
+  const envEditor = (env.VISUAL || env.EDITOR || "").trim();
+  if (envEditor) {
+    const parts = parseCommandString(envEditor);
+    if (parts.length > 0 && commandExists(parts[0], env)) {
+      const base = path.basename(parts[0]);
+      if (TERMINAL_EDITOR_NAMES.has(base)) {
+        const launcher = terminalEditorLauncher(env, parts, filePath);
+        if (launcher) {
+          return launcher;
+        }
+      } else {
+        return {
+          command: parts[0],
+          args: [...parts.slice(1), filePath],
+          label: base,
+        };
+      }
+    }
+  }
+
+  for (const [command, baseArgs] of GUI_EDITOR_CANDIDATES) {
+    if (commandExists(command, env)) {
+      return { command, args: [...baseArgs, filePath], label: command };
+    }
+  }
+
+  for (const command of TERMINAL_EDITOR_CANDIDATES) {
+    if (commandExists(command, env)) {
+      const launcher = terminalEditorLauncher(env, [command], filePath);
+      if (launcher) {
+        return launcher;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Launch the editor detached. Resolves true once the process spawned (a GUI CLI
+ * launcher may exit immediately; a terminal emulator may stay alive while the
+ * user edits, so we do not wait for it to close).
+ */
+function launchEditorDetached(spec: LaunchSpec, cwd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const child = spawn(spec.command, spec.args, {
+        stdio: "ignore",
+        cwd,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        shell: process.platform === "win32",
+      });
+      child.once("error", () => finish(false));
+      child.once("spawn", () => {
+        child.unref();
+        finish(true);
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+/**
+ * Delete stale temp exports from previous runs (older than 24h) so an open
+ * editor buffer is never pulled out from under the user.
+ */
+function cleanupStaleTempExports(dir: string): void {
+  try {
+    const now = Date.now();
+    for (const entry of fs.readdirSync(dir)) {
+      const entryPath = path.join(dir, entry);
+      try {
+        const stat = fs.statSync(entryPath);
+        if (stat.isFile() && now - stat.mtimeMs > TEMP_EXPORT_MAX_AGE_MS) {
+          fs.unlinkSync(entryPath);
+        }
+      } catch {
+        // Best effort cleanup.
+      }
+    }
+  } catch {
+    // Directory may not exist yet.
+  }
 }
 
 /**
@@ -581,6 +863,10 @@ function describeToolFilter(toolFilter: ToolFilter | null): string | null {
 }
 
 const OUTPUT_DIR = path.join(os.homedir(), ".pi", "agent", "pi-sessions-extracted");
+const TEMP_EXPORT_DIR = path.join(os.tmpdir(), "pi-md-export");
+const ACTION_COPY = "Copy to clipboard";
+const ACTION_SAVE = `Save to .md file in ${OUTPUT_DIR}/`;
+const ACTION_OPEN = "Save & open in editor";
 
 export default function (pi: ExtensionAPI) {
   pi.registerCommand("md", {
@@ -642,8 +928,9 @@ export default function (pi: ExtensionAPI) {
       const extrasSuffix = extras.length > 0 ? ` (with ${extras.join(" + ")})` : "";
       const title = `Export session${turnSuffix}${extrasSuffix} as Markdown`;
       const choice = await ctx.ui.select(`${title}\n\nSelect export method:`, [
-        "Copy to clipboard",
-        `Save to .md file in ${OUTPUT_DIR}/`,
+        ACTION_COPY,
+        ACTION_SAVE,
+        ACTION_OPEN,
       ]);
 
       if (!choice) {
@@ -664,9 +951,37 @@ export default function (pi: ExtensionAPI) {
         const suffix = extrasSuffix;
         const mode = exportAll ? " (full file)" : " (branch)";
 
-        if (choice === "Copy to clipboard") {
+        if (choice === ACTION_COPY) {
           await copyToClipboard(result.content);
           ctx.ui.notify(`Copied to clipboard${suffix}${mode}`, "success");
+          return;
+        }
+
+        if (choice === ACTION_OPEN) {
+          fs.mkdirSync(TEMP_EXPORT_DIR, { recursive: true });
+          cleanupStaleTempExports(TEMP_EXPORT_DIR);
+          const tempFile = path.join(TEMP_EXPORT_DIR, result.filename);
+          fs.writeFileSync(tempFile, result.content, "utf-8");
+
+          const launch = resolveEditorLaunch(tempFile);
+          if (!launch) {
+            ctx.ui.notify(
+              `Saved temp export${suffix}${mode}: ${tempFile}\nNo editor found (set $VISUAL/$EDITOR or install code/zed).`,
+              "warning"
+            );
+            return;
+          }
+
+          const launched = await launchEditorDetached(launch, ctx.cwd || process.cwd());
+          if (!launched) {
+            ctx.ui.notify(
+              `Saved temp export${suffix}${mode}: ${tempFile}\nFailed to launch editor: ${launch.label}`,
+              "error"
+            );
+            return;
+          }
+
+          ctx.ui.notify(`Opened in ${launch.label}${suffix}${mode}: ${tempFile}`, "success");
           return;
         }
 

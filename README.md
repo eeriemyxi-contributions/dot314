@@ -1,9 +1,6 @@
-> ### Fork changes (`eeriemyxi-contributions/dot314`)
+> **Fork changes** (`eeriemyxi-contributions/dot314`) — modified extensions:
 >
-> Fork of [`w-winter/dot314`](https://github.com/w-winter/dot314). Changes so far, all in `pi-md-export` (see [`packages/pi-md-export/README.md`](packages/pi-md-export/README.md) for details):
->
-> - **Linux clipboard fix**: copying uses `wl-copy` on Wayland and `xclip`/`xsel` on X11 instead of the native clipboard module, which missed Wayland and printed `Somebody else owns the clipboard now` into the Pi TUI.
-> - **Save & open in editor**: new third `/md` menu option that writes a temporary Markdown export to `/tmp/pi-md-export/` and opens it in your editor (auto-detected from `$VISUAL`/`$EDITOR`, GUI editors, or a new terminal/tmux window for terminal editors).
+> - [`pi-md-export`](packages/pi-md-export/README.md)
 
 # dot314
 
